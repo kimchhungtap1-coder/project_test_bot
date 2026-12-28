@@ -334,9 +334,8 @@ def health():
     return {"status": "ok"}, 200
 
 
-@app.post("/webhook")
-def webhook():
-
+    logger.info("========== WEBHOOK RECEIVED ==========")
+    logger.info("Request headers received")
     global PENDING_RECIPIENT
 
     # Verify Telegram webhook secret if configured.
