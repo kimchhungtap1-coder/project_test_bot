@@ -1,452 +1,336 @@
-
 import os
 import re
-import json
+import logging
+import threading
 import requests
 from flask import Flask, request
 
-# ======================
-# CONFIG
-# ======================
-
-TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+# =========================================================
+# CONFIGURATION
+# =========================================================
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID_RAW = os.getenv("ADMIN_ID", "0")
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
 
-if not TOKEN or not ADMIN_ID:
-    raise RuntimeError("BOT_TOKEN and ADMIN_ID are required")
+if not BOT_TOKEN:
+    raise RuntimeError("Missing BOT_TOKEN environment variable")
 
-API = f"https://api.telegram.org/bot{TOKEN}"
+try:
+    ADMIN_ID = int(ADMIN_ID_RAW)
+except ValueError:
+    raise RuntimeError("ADMIN_ID must be your numeric Telegram user ID")
 
+if ADMIN_ID == 0:
+    raise RuntimeError("Missing or invalid ADMIN_ID environment variable")
+
+API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 app = Flask(__name__)
-USERS_FILE = "users.json"
 
-# ======================
-# DATABASE
-# ======================
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("telegram_bot")
 
-if not os.path.exists(USERS_FILE):
-    with open(USERS_FILE, "w") as f:
-        json.dump({}, f)
+# =========================================================
+# TEMPORARY RAM ONLY — NOTHING IS WRITTEN TO DISK
+# =========================================================
+# Key: Telegram user ID (as string)
+# Value: chat_id, username, phone
+CUSTOMERS = {}
 
-def load_users():
-    try:
-        with open(USERS_FILE, "r") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+# Current admin recipient selection; cleared on process restart.
+PENDING_RECIPIENT = None
 
-def save_users(data):
-    temp = USERS_FILE + ".tmp"
+# Prevent two simultaneous webhook threads changing state at once.
+STATE_LOCK = threading.RLock()
 
-    with open(temp, "w") as f:
-        json.dump(data, f, indent=4)
 
-    os.replace(temp, USERS_FILE)
-
-# ======================
-# TELEGRAM API
-# ======================
-
+# =========================================================
+# TELEGRAM API HELPERS
+# =========================================================
 def telegram_request(method, payload):
     try:
         response = requests.post(
-            f"{API}/{method}",
+            f"{API_URL}/{method}",
             json=payload,
-            timeout=30
+            timeout=25
         )
         response.raise_for_status()
-
         result = response.json()
 
         if not result.get("ok"):
-            print("Telegram error:", result)
-            return False
-
-        return result.get("result", True)
-
-    except requests.RequestException as e:
-        print("Request error:", e)
-        return False
-
-def send_message(chat_id, text, reply_markup=None):
-    payload = {
-        "chat_id": chat_id,
-        "text": text
-    }
-
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-
-    return telegram_request("sendMessage", payload)
-
-def send_photo(chat_id, file_id, caption=None):
-    payload = {
-        "chat_id": chat_id,
-        "photo": file_id
-    }
-
-    if caption:
-        payload["caption"] = caption
-
-    return telegram_request("sendPhoto", payload)
-
-def send_video(chat_id, file_id, caption=None):
-    payload = {
-        "chat_id": chat_id,
-        "video": file_id
-    }
-
-    if caption:
-        payload["caption"] = caption
-
-    return telegram_request("sendVideo", payload)
-
-def send_document(chat_id, file_id, caption=None):
-    payload = {
-        "chat_id": chat_id,
-        "document": file_id
-    }
-
-    if caption:
-        payload["caption"] = caption
-
-    return telegram_request("sendDocument", payload)
-
-# ======================
-# CUSTOMER DATABASE
-# ======================
-
-def normalize_phone(phone):
-    phone = re.sub(r"\D", "", str(phone))
-
-    if phone.startswith("0"):
-        phone = "855" + phone[1:]
-
-    return phone
-
-def find_customer(target, users):
-    target = target.strip()
-
-    if target.startswith("@"):
-        username = target[1:].lower()
-
-        for uid, info in users.items():
-            if not isinstance(info, dict):
-                continue
-
-            saved_username = (
-                info.get("username") or ""
-            ).lower()
-
-            if saved_username == username:
-                return uid
-
-    else:
-        phone = normalize_phone(target)
-
-        if not phone:
+            logger.error("Telegram API %s failed: %s", method, result)
             return None
 
-        for uid, info in users.items():
-            if not isinstance(info, dict):
-                continue
+        return result.get("result")
 
-            saved_phone = normalize_phone(
-                info.get("phone", "")
-            )
+    except requests.RequestException:
+        logger.exception("Telegram API request failed: %s", method)
+        return None
 
-            if saved_phone and saved_phone == phone:
-                return uid
+
+def send_message(chat_id, text, reply_markup=None):
+    payload = {"chat_id": chat_id, "text": text}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    return telegram_request("sendMessage", payload)
+
+
+def normalize_phone(value):
+    digits = re.sub(r"\D", "", str(value or ""))
+    # Treat common Cambodian local and international forms as equivalent.
+    if digits.startswith("855"):
+        return "0" + digits[3:]
+    return digits
+
+
+def remember_customer(message):
+    """Remember only people who message this bot in a private chat."""
+    user = message.get("from") or {}
+    chat = message.get("chat") or {}
+
+    if chat.get("type") != "private":
+        return
+
+    user_id = user.get("id")
+    chat_id = chat.get("id")
+    if not user_id or not chat_id or user_id == ADMIN_ID:
+        return
+
+    key = str(user_id)
+
+    with STATE_LOCK:
+        customer = CUSTOMERS.setdefault(
+            key,
+            {"chat_id": chat_id, "username": None, "phone": None}
+        )
+        customer["chat_id"] = chat_id
+
+        if user.get("username"):
+            customer["username"] = user["username"].lstrip("@").lower()
+
+        contact = message.get("contact")
+        # Only accept the sender's own contact, not somebody else's contact.
+        if contact and contact.get("user_id") == user_id:
+            customer["phone"] = contact.get("phone_number")
+
+    logger.info("Customer available in RAM: user_id=%s", user_id)
+
+
+def find_customer(target):
+    target = target.strip()
+
+    with STATE_LOCK:
+        if target.startswith("@"):
+            wanted = target[1:].lower()
+            for customer in CUSTOMERS.values():
+                if customer.get("username") == wanted:
+                    return customer.get("chat_id")
+            return None
+
+        wanted_phone = normalize_phone(target)
+        if not wanted_phone:
+            return None
+
+        for customer in CUSTOMERS.values():
+            saved_phone = customer.get("phone")
+            if saved_phone and normalize_phone(saved_phone) == wanted_phone:
+                return customer.get("chat_id")
 
     return None
 
-def save_customer(msg, users):
-    user = msg.get("from", {})
 
-    if not user.get("id"):
-        return
-
-    if user["id"] == ADMIN_ID:
-        return
-
-    if msg.get("chat", {}).get("type") != "private":
-        return
-
-    uid = str(user["id"])
-
-    if uid not in users:
-        users[uid] = {}
-
-    users[uid]["chat_id"] = msg["chat"]["id"]
-
-    if user.get("username"):
-        users[uid]["username"] = user["username"].lower()
-
-    contact = msg.get("contact")
-
-    if contact and contact.get("user_id") == user["id"]:
-        users[uid]["phone"] = contact.get("phone_number", "")
-
-    save_users(users)
-
-# ======================
-# ADMIN TEXT MESSAGE
-# ======================
-
-def admin_send_text(admin_chat, command, users):
-    parts = command.split(maxsplit=2)
-
-    if len(parts) < 3:
-        send_message(
-            admin_chat,
-            "Usage:\n/send @username Your message\n"
-            "/send 0123456789 Your message"
-        )
-        return
-
-    target = parts[1]
-    message = parts[2]
-
-    customer_id = find_customer(target, users)
-
-    if not customer_id:
-        send_message(admin_chat, "❌ Customer not found.")
-        return
-
-    customer_chat = users[customer_id].get("chat_id")
-
-    if not customer_chat:
-        send_message(admin_chat, "❌ Chat ID not found.")
-        return
-
-    if send_message(customer_chat, message):
-        send_message(admin_chat, "✅ Message sent!")
-    else:
-        send_message(admin_chat, "❌ Failed to send message.")
-
-# ======================
-# ADMIN MEDIA
-# ======================
-
-def admin_prepare_media(admin_chat, command, users):
-    parts = command.split(maxsplit=2)
-
-    if len(parts) < 2:
-        send_message(
-            admin_chat,
-            "Usage:\n"
-            "/sendphoto @username\n"
-            "/sendvideo @username\n"
-            "/senddocument @username"
-        )
-        return
-
-    media_type = parts[0][1:].lower()
-    target = parts[1]
-    caption = parts[2] if len(parts) > 2 else ""
-
-    customer_id = find_customer(target, users)
-
-    if not customer_id:
-        send_message(admin_chat, "❌ Customer not found.")
-        return
-
-    users.setdefault("_meta", {})
-    users["_meta"].setdefault("pending_media", {})
-
-    users["_meta"]["pending_media"][str(ADMIN_ID)] = {
-        "customer_id": customer_id,
-        "media_type": media_type,
-        "caption": caption
-    }
-
-    save_users(users)
-
+# =========================================================
+# ADMIN COMMANDS
+# =========================================================
+def show_admin_help(chat_id):
     send_message(
-        admin_chat,
-        f"✅ Customer selected.\n"
-        f"Now send your {media_type.replace('send', '')}.\n"
-        f"Use /cancel to cancel."
+        chat_id,
+        "🇰🇭 សួស្តី Admin!\n\n"
+        "សូមជ្រើសរើសអតិថិជន៖\n"
+        "/send @username\n"
+        "/send 0123456789\n\n"
+        "បន្ទាប់មកផ្ញើ Text, Photo, Video, Document ឬ Audio "
+        "មកក្នុង Chat នេះ។ Bot នឹងបញ្ជូនទៅអតិថិជនដែលបានជ្រើសរើស។\n\n"
+        "/done — បញ្ចប់ការផ្ញើ\n"
+        "/cancel — បោះបង់\n"
+        "/customers — ចំនួនអតិថិជនដែលមានក្នុង RAM"
     )
 
-def admin_process_media(admin_chat, msg, users):
-    pending = users.get("_meta", {}).get(
-        "pending_media", {}
-    )
 
-    task = pending.get(str(ADMIN_ID))
+def handle_admin_command(chat_id, text):
+    global PENDING_RECIPIENT
 
-    if not task:
+    parts = text.strip().split(maxsplit=1)
+    command = parts[0].split("@")[0].lower()
+
+    if command == "/start" or command == "/help":
+        with STATE_LOCK:
+            PENDING_RECIPIENT = None
+        show_admin_help(chat_id)
+        return True
+
+    if command == "/send":
+        if len(parts) != 2 or not parts[1].strip():
+            send_message(
+                chat_id,
+                "សូមប្រើ៖\n"
+                "/send @username\n"
+                "ឬ\n"
+                "/send 0123456789"
+            )
+            return True
+
+        target = parts[1].strip()
+        customer_chat_id = find_customer(target)
+
+        if not customer_chat_id:
+            if target.startswith("@"):
+                reason = (
+                    "មិនមាន Username នេះក្នុង RAM ទេ។ "
+                    "សូមឱ្យអតិថិជនចូល Bot ហើយចុច /start ជាមុន។"
+                )
+            else:
+                reason = (
+                    "មិនមានលេខនេះក្នុង RAM ទេ។ "
+                    "សូមឱ្យអតិថិជនចុច /start និងចែករំលែក Contact "
+                    "ផ្ទាល់ខ្លួនជាមុន។"
+                )
+            send_message(chat_id, "❌ " + reason)
+            return True
+
+        with STATE_LOCK:
+            PENDING_RECIPIENT = customer_chat_id
+
+        send_message(
+            chat_id,
+            "✅ បានជ្រើសរើសអតិថិជនរួចហើយ!\n\n"
+            "ឥឡូវនេះ សូមផ្ញើ Text, Photo, Video, Document ឬ Audio។\n"
+            "Bot នឹងបញ្ជូនភ្លាមៗ។\n\n"
+            "/done — បញ្ចប់\n"
+            "/cancel — បោះបង់"
+        )
+        return True
+
+    if command in ("/done", "/cancel"):
+        with STATE_LOCK:
+            had_recipient = PENDING_RECIPIENT is not None
+            PENDING_RECIPIENT = None
+
+        if had_recipient:
+            send_message(
+                chat_id,
+                "✅ បានបញ្ចប់។" if command == "/done"
+                else "ការផ្ញើត្រូវបានបោះបង់។"
+            )
+        else:
+            send_message(chat_id, "មិនមានការផ្ញើដែលកំពុងដំណើរការទេ។")
+        return True
+
+    if command == "/customers":
+        with STATE_LOCK:
+            count = len(CUSTOMERS)
+        send_message(
+            chat_id,
+            f"👥 អតិថិជនដែលមានក្នុង RAM បច្ចុប្បន្ន៖ {count}\n"
+            "ទិន្នន័យនេះនឹងបាត់នៅពេល Bot Restart។"
+        )
+        return True
+
+    return False
+
+
+def forward_admin_message(admin_chat_id, message):
+    """Copy the admin's original message to the selected customer."""
+    with STATE_LOCK:
+        recipient = PENDING_RECIPIENT
+
+    if not recipient:
         return False
 
-    media_type = task["media_type"]
-    customer_id = task["customer_id"]
-
-    customer_chat = users.get(
-        customer_id, {}
-    ).get("chat_id")
-
-    if not customer_chat:
-        pending.pop(str(ADMIN_ID), None)
-        save_users(users)
-        send_message(admin_chat, "❌ Customer not found.")
+    # Never forward service/system messages.
+    if "message_id" not in message:
+        send_message(admin_chat_id, "⚠️ មិនអាចបញ្ជូនមាតិកាប្រភេទនេះបានទេ។")
         return True
 
-    file_id = None
-
-    if media_type == "sendphoto" and msg.get("photo"):
-        file_id = msg["photo"][-1]["file_id"]
-
-    elif media_type == "sendvideo" and msg.get("video"):
-        file_id = msg["video"]["file_id"]
-
-    elif media_type == "senddocument" and msg.get("document"):
-        file_id = msg["document"]["file_id"]
-
-    if not file_id:
-        send_message(
-            admin_chat,
-            "⚠️ Please send the correct file type."
-        )
-        return True
-
-    caption = msg.get("caption") or task.get("caption") or ""
-
-    if media_type == "sendphoto":
-        result = send_photo(customer_chat, file_id, caption)
-
-    elif media_type == "sendvideo":
-        result = send_video(customer_chat, file_id, caption)
-
-    else:
-        result = send_document(customer_chat, file_id, caption)
-
-    pending.pop(str(ADMIN_ID), None)
-    save_users(users)
+    result = telegram_request(
+        "copyMessage",
+        {
+            "chat_id": recipient,
+            "from_chat_id": admin_chat_id,
+            "message_id": message["message_id"]
+        }
+    )
 
     if result:
-        send_message(admin_chat, "✅ Media sent successfully!")
+        send_message(admin_chat_id, "✅ បានបញ្ជូនទៅអតិថិជនរួចហើយ!")
     else:
-        send_message(admin_chat, "❌ Media delivery failed.")
+        send_message(
+            admin_chat_id,
+            "❌ បញ្ជូនមិនបានទេ។ អតិថិជនអាចបាន Block Bot "
+            "ឬ Chat ID មិនអាចប្រើបាន។"
+        )
 
     return True
 
-# ======================
-# HOME
-# ======================
 
-@app.route("/", methods=["GET"])
+# =========================================================
+# FLASK ROUTES
+# =========================================================
+@app.get("/")
 def home():
-    return "PRIVATE BOT RUNNING"
+    return "PRIVATE BOT RUNNING", 200
 
-# ======================
-# WEBHOOK
-# ======================
 
-@app.route("/webhook", methods=["POST"])
+@app.get("/health")
+def health():
+    return {"status": "ok"}, 200
+
+
+@app.post("/webhook")
 def webhook():
-    data = request.get_json(silent=True)
+    global PENDING_RECIPIENT
 
-    if not data:
-        return "OK"
+    update = request.get_json(silent=True)
+    if not isinstance(update, dict):
+        return "OK", 200
 
-    users = load_users()
+    message = update.get("message")
+    if not isinstance(message, dict):
+        return "OK", 200
 
-    # Duplicate protection
-    update_id = data.get("update_id")
+    sender = message.get("from") or {}
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    user_id = sender.get("id")
+    text = message.get("text", "")
 
-    if update_id is not None:
-        users.setdefault("_meta", {})
-        seen = users["_meta"].setdefault("seen_updates", [])
+    if not chat_id or not user_id or chat.get("type") != "private":
+        return "OK", 200
 
-        if update_id in seen:
-            return "OK"
+    # Save customer in volatile RAM when they interact with the bot.
+    remember_customer(message)
 
-        seen.append(update_id)
-        users["_meta"]["seen_updates"] = seen[-200:]
+    # Admin-only controls and sending.
+    if user_id == ADMIN_ID:
+        if text and handle_admin_command(chat_id, text):
+            return "OK", 200
 
-        save_users(users)
+        if forward_admin_message(chat_id, message):
+            return "OK", 200
 
-    # Register customers
-    if "message" not in data:
-        return "OK"
-
-    msg = data["message"]
-
-    user_id = msg["from"]["id"]
-    chat_id = msg["chat"]["id"]
-    chat_type = msg["chat"]["type"]
-
-    text = msg.get("text", "")
-    caption = msg.get("caption", "")
-
-    if "new_chat_members" in msg or "left_chat_member" in msg:
-        return "OK"
-
-    save_customer(msg, users)
-
-    # ======================
-    # ADMIN COMMANDS
-    # ======================
-
-    if user_id == ADMIN_ID and chat_type == "private":
-
-        command = text or caption
-
-        if command.startswith("/send "):
-            admin_send_text(chat_id, command, users)
-            return "OK"
-
-        if command.startswith((
-            "/sendphoto",
-            "/sendvideo",
-            "/senddocument"
-        )):
-            admin_prepare_media(chat_id, command, users)
-            return "OK"
-
-        if command == "/cancel":
-            pending = users.get("_meta", {}).get(
-                "pending_media", {}
-            )
-
-            pending.pop(str(ADMIN_ID), None)
-            save_users(users)
-
-            send_message(chat_id, "✅ Cancelled.")
-            return "OK"
-
-        if admin_process_media(chat_id, msg, users):
-            return "OK"
-
-    # ======================
-    # START
-    # ======================
-
-    if text == "/start":
         send_message(
             chat_id,
-            "🇰🇭 Welcome!\n\n"
-            "This is a private messaging bot.\n"
-            "You can share your contact using /share_contact."
+            "សូមប្រើ /start ដើម្បីមើលរបៀបប្រើ Bot។"
         )
-        return "OK"
+        return "OK", 200
 
-    # ======================
-    # SHARE CONTACT
-    # ======================
-
-    if text == "/share_contact":
-        keyboard = {
+    # Customer experience.
+    if text and text.split()[0].split("@")[0] == "/start":
+        contact_button = {
             "keyboard": [
-                [
-                    {
-                        "text": "📱 Share My Phone Number",
-                        "request_contact": True
-                    }
-                ]
+                [{
+                    "text": "📱 ចែករំលែកលេខទូរស័ព្ទ",
+                    "request_contact": True
+                }]
             ],
             "resize_keyboard": True,
             "one_time_keyboard": True
@@ -454,41 +338,45 @@ def webhook():
 
         send_message(
             chat_id,
-            "Please share your own phone number:",
-            reply_markup=keyboard
+            "🇰🇭 សួស្តី! សូមស្វាគមន៍មកកាន់ Bot។\n\n"
+            "ដើម្បីឱ្យ Admin អាចស្វែងរកអ្នកតាមលេខទូរស័ព្ទ "
+            "សូមចុចប៊ូតុងខាងក្រោមដើម្បីចែករំលែក Contact ផ្ទាល់ខ្លួន។\n"
+            "អ្នកក៏អាចប្រើ Username របស់អ្នកបានដែរ។",
+            reply_markup=contact_button
         )
+        return "OK", 200
 
-        return "OK"
-
-    # ======================
-    # CONTACT RECEIVED
-    # ======================
-
-    if "contact" in msg:
-        contact = msg["contact"]
-
+    if "contact" in message:
+        contact = message["contact"]
         if contact.get("user_id") == user_id:
-            send_message(chat_id, "✅ Contact saved!")
+            send_message(
+                chat_id,
+                "✅ បានទទួលលេខទូរស័ព្ទហើយ។ អ្នកអាចទាក់ទង Bot បានគ្រប់ពេល។",
+                reply_markup={"remove_keyboard": True}
+            )
         else:
-            send_message(chat_id, "❌ Share your own contact.")
+            send_message(
+                chat_id,
+                "សូមចែករំលែក Contact ផ្ទាល់ខ្លួនរបស់អ្នក "
+                "ដោយប្រើប៊ូតុងខាងលើ។"
+            )
+        return "OK", 200
 
-        return "OK"
+    return "OK", 200
 
-    return "OK"
 
-# ======================
-# RUN
-# ======================
-
+# =========================================================
+# WEBHOOK REGISTRATION
+# =========================================================
 if __name__ == "__main__":
-
     if WEBHOOK_URL:
-        telegram_request(
+        result = telegram_request(
             "setWebhook",
             {"url": f"{WEBHOOK_URL}/webhook"}
         )
+        logger.info("Webhook registration result: %s", result)
 
     app.run(
         host="0.0.0.0",
-        port=int(os.getenv("PORT", 10000))
+        port=int(os.getenv("PORT", "10000"))
     )
